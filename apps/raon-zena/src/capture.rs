@@ -115,17 +115,21 @@ pub use dxgi::DxgiSource;
 mod dxgi {
     use super::{Frame, FrameSource};
     use anyhow::{Context, Result};
+    use std::time::{Duration, Instant};
     use windows::core::Interface;
-    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::Graphics::Dxgi::*;
 
+    const DXGI_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
     pub struct DxgiSource {
         device: ID3D11Device,
         ctx: ID3D11DeviceContext,
-        dup: IDXGIOutputDuplication,
+        output: IDXGIOutput1,
+        dup: Option<IDXGIOutputDuplication>,
         staging: Option<ID3D11Texture2D>,
         src_w: usize,
         src_h: usize,
@@ -133,6 +137,8 @@ mod dxgi {
         step: usize,
         /// Privacy lock: frames are still acquired and released (same pacing) but never copied or mapped.
         paused: bool,
+        last_retry: Instant,
+        logged_unavailable: bool,
     }
 
     // The COM objects are only used from the capture thread that owns the source.
@@ -160,16 +166,27 @@ mod dxgi {
                 let output: IDXGIOutput1 = adapter.EnumOutputs(0)?.cast()?;
                 let desc = output.GetDesc()?;
                 let r = desc.DesktopCoordinates;
-                let dup = output.DuplicateOutput(&device)?;
+                let (dup, logged_unavailable) = match output.DuplicateOutput(&device) {
+                    Ok(d) => (Some(d), false),
+                    Err(e) => {
+                        eprintln!(
+                            "[capture] DXGI DuplicateOutput unavailable ({e}); continuing without desktop capture and retrying periodically"
+                        );
+                        (None, true)
+                    }
+                };
                 Ok(Self {
                     device,
                     ctx,
+                    output,
                     dup,
                     staging: None,
-                    src_w: (r.right - r.left) as usize,
-                    src_h: (r.bottom - r.top) as usize,
+                    src_w: (r.right - r.left).max(1) as usize,
+                    src_h: (r.bottom - r.top).max(1) as usize,
                     step: step.max(1),
                     paused: false,
+                    last_retry: Instant::now(),
+                    logged_unavailable,
                 })
             }
         }
@@ -192,22 +209,67 @@ mod dxgi {
 
         fn next_frame(&mut self) -> Result<Option<Frame>> {
             unsafe {
+                if self.dup.is_none() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if self.paused {
+                        return Ok(None);
+                    }
+                    if self.last_retry.elapsed() >= DXGI_RETRY_INTERVAL {
+                        self.last_retry = Instant::now();
+                        match self.output.DuplicateOutput(&self.device) {
+                            Ok(d) => {
+                                self.dup = Some(d);
+                                self.logged_unavailable = false;
+                                eprintln!("[capture] DXGI DuplicateOutput attached");
+                            }
+                            Err(e) if !self.logged_unavailable => {
+                                self.logged_unavailable = true;
+                                eprintln!(
+                                    "[capture] DXGI DuplicateOutput unavailable ({e}); retrying periodically"
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    return Ok(None);
+                }
+
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut res: Option<IDXGIResource> = None;
-                match self.dup.AcquireNextFrame(50, &mut info, &mut res) {
+                let acquire = self
+                    .dup
+                    .as_ref()
+                    .unwrap()
+                    .AcquireNextFrame(50, &mut info, &mut res);
+                match acquire {
                     Ok(()) => {}
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                    Err(e)
+                        if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == E_ACCESSDENIED =>
+                    {
+                        self.dup = None;
+                        self.staging = None;
+                        self.last_retry = Instant::now();
+                        if !self.logged_unavailable {
+                            self.logged_unavailable = true;
+                            eprintln!(
+                                "[capture] DXGI DuplicateOutput access lost ({e}); retrying periodically"
+                            );
+                        }
+                        return Ok(None);
+                    }
                     Err(e) => return Err(e.into()),
                 }
                 if self.paused {
                     drop(res);
-                    self.dup.ReleaseFrame()?;
+                    self.dup.as_ref().unwrap().ReleaseFrame()?;
                     return Ok(None);
                 }
                 let tex: ID3D11Texture2D = res.context("no frame resource")?.cast()?;
+                let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut tex_desc);
                 if self.staging.is_none() {
-                    let mut d = D3D11_TEXTURE2D_DESC::default();
-                    tex.GetDesc(&mut d);
+                    let mut d = tex_desc;
                     d.Usage = D3D11_USAGE_STAGING;
                     d.BindFlags = 0;
                     d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -224,17 +286,19 @@ mod dxgi {
                 let mut m = D3D11_MAPPED_SUBRESOURCE::default();
                 self.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
                 let (w, h) = self.size();
+                let copy_w = w.min((tex_desc.Width as usize) / self.step);
+                let copy_h = h.min((tex_desc.Height as usize) / self.step);
                 let mut out = vec![0u8; w * h * 4];
                 let base = m.pData as *const u8;
-                for y in 0..h {
+                for y in 0..copy_h {
                     let row = base.add(y * self.step * m.RowPitch as usize);
-                    for x in 0..w {
+                    for x in 0..copy_w {
                         let s = row.add(x * self.step * 4);
                         std::ptr::copy_nonoverlapping(s, out.as_mut_ptr().add((y * w + x) * 4), 4);
                     }
                 }
                 self.ctx.Unmap(staging, 0);
-                self.dup.ReleaseFrame()?;
+                self.dup.as_ref().unwrap().ReleaseFrame()?;
                 Ok(Some(Frame {
                     width: w,
                     height: h,
